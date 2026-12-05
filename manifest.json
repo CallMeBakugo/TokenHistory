@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "bakugo.token-usage",
+  "name": "TokenHistory",
+  "version": "1.0.0",
+  "author": "CallMeBakugo",
+  "description": "Browse local Codex and Hermes token usage by day in weekly and monthly charts or a calendar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "TokenHistory",
+    "description": "Browse daily token totals and history.",
+    "category": "Tools",
+    "defaultSection": "right",
+    "allowMultiple": false
+  },
+  "homepage": "https://github.com/CallMeBakugo/TokenHistory",
+  "license": "MIT"
+}

@@ -1,0 +1,21 @@
+{
+  "title": "TokenHistory",
+  "week": "Week",
+  "month": "Month",
+  "calendar": "Calendar",
+  "previous": "Previous period",
+  "next": "Next period",
+  "tokens": {"one": "%1 token", "other": "%1 tokens"},
+  "today": "Today · %1",
+  "loading": "Reading token history…",
+  "error": "Token history unavailable",
+  "partial": "Some usage records could not be read.",
+  "approx": "Approximate · some usage spans midnight",
+  "before": "No recorded history",
+  "range": "%1 – %2",
+  "estimate": "≈ %1",
+  "periodTotal": "Period total",
+  "millions": "%1M",
+  "thousands": "%1k",
+  "billions": "%1B"
+}
