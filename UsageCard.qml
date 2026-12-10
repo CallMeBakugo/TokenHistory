@@ -14,7 +14,7 @@ Column {
     property int shift: 0
     property string picked: ""
     property string hoveredDay: ""
-    readonly property string today: history.today || Dates.formatDay(new Date())
+    property string today: history.today || Dates.formatDay(new Date())
     readonly property string month: Dates.monthStart(today, shift)
     readonly property string weekEnd: Dates.offsetDay(today, shift * 7)
     readonly property var dates: mode === "week" ? Dates.range(Dates.offsetDay(weekEnd, -6), 7) : Dates.monthDays(month)

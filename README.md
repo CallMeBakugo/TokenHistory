@@ -38,7 +38,7 @@ It defaults to the right side of the bar. The first open may take a moment while
 
 ## How the count works
 
-**Codex desktop and CLI.** TokenHistory reads response usage records in `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions`, including compressed rollouts. The default home is `~/.codex`. It uses each response’s reported total, or its input plus output when a total is absent. That already includes cached input and reasoning. Older rollouts use the last request’s usage from token-count events. The collector recognizes repeated records and stores its read position between scans.
+**Codex desktop and CLI.** TokenHistory reads response usage records in `$CODEX_HOME/sessions` and `$CODEX_HOME/archived_sessions`, including compressed rollouts. The default home is `~/.codex`. It uses each response’s reported total, or its input plus output when a total is absent. That already includes cached input and reasoning. Older rollouts use the last request’s usage from token-count events. The collector recognizes repeated records and stores its read position between scans. It skips records over 256 KiB and resumes large plain logs in batches. Each compressed archive has a two-second and 128 MiB decompressed scan budget. The widget reports partial coverage when it skips data.
 
 **Hermes Agent.** The collector opens local `state.db` files read-only in the default home, the configured Hermes home and named profiles. It tracks increases in model counters, with session totals as a fallback for sessions without model rows. Hermes reports input, output, cache reads and cache writes separately, so the widget adds those four fields.
 
@@ -48,7 +48,7 @@ Coverage depends on the usage records available locally. Requests from a differe
 
 ## Storage and privacy
 
-TokenHistory runs locally without accounts, API keys or network access. It watches the source files, refreshes after changes and checks again when you open the popup. One collector serves all monitors.
+TokenHistory runs locally without accounts, API keys or network access. It watches the source files, refreshes after changes and checks again when you open the popup. One collector serves all monitors. The bar receives the trailing week, and each popup reads its selected week or month from the local database.
 
 History is stored in `$XDG_STATE_HOME/omarchy/token-usage/history.sqlite3`, usually `~/.local/state/omarchy/token-usage/history.sqlite3`. It contains token counts, dates, read positions and identifiers used to recognize records already counted. Prompts, responses and credentials are excluded. Once imported, usage remains available after its original session file is removed.
 

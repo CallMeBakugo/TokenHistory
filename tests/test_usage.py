@@ -1,5 +1,6 @@
 import json
 import os
+from datetime import date, timedelta
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -73,8 +74,11 @@ class UsageTests(unittest.TestCase):
         self.logs.mkdir(parents=True)
         self.log = self.logs / "rollout-example.jsonl"
 
-    def snapshot(self):
-        return usage.refresh(self.db)[1]
+    def snapshot(self, month=11):
+        latest = usage.refresh(self.db)[1]
+        first = date(2026, month, 1)
+        last = first + timedelta(days=27)
+        return latest | usage.period(self.db, first, last)
 
     def test_responses_survive_copy_compression_and_deletion(self):
         first = response("a", 15, 15, "2026-11-03T04:59:00Z")
@@ -92,7 +96,7 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(self.snapshot()["days"], expected)
         fork.unlink()
         with sqlite3.connect(self.history) as reopened:
-            self.assertEqual(usage.refresh(reopened)[1]["days"], expected)
+            self.assertEqual(usage.period(reopened, date(2026, 11, 1), date(2026, 11, 30))["days"], expected)
 
     def test_legacy_repeat_and_partial_write(self):
         append(self.log, legacy(100, 10, "2026-06-01T12:03:00Z"),
@@ -100,10 +104,10 @@ class UsageTests(unittest.TestCase):
         event = json.dumps(legacy(110, 10, "2026-06-01T12:05:00Z")).encode()
         with self.log.open("ab") as stream:
             stream.write(event[:50])
-        self.assertEqual(self.snapshot()["days"], {"2026-06-01": 10})
+        self.assertEqual(self.snapshot(6)["days"], {"2026-06-01": 10})
         with self.log.open("ab") as stream:
             stream.write(event[50:] + b"\n")
-        self.assertEqual(self.snapshot()["days"], {"2026-06-01": 20})
+        self.assertEqual(self.snapshot(6)["days"], {"2026-06-01": 20})
 
     def test_hermes_profile_with_counters_spanning_midnight(self):
         profile = self.hermes / "profiles" / "example"
@@ -131,9 +135,53 @@ class UsageTests(unittest.TestCase):
     def test_bad_archive_keeps_other_sources_available(self):
         append(self.log, response("c", 90, 90, "2026-12-04T12:00:00Z"))
         (self.logs / "rollout-broken.jsonl.zst").write_bytes(b"invalid")
-        history = self.snapshot()
+        history = self.snapshot(12)
         self.assertEqual(history["days"], {"2026-12-04": 90})
         self.assertTrue(history["partial"])
+
+    def test_bounded_records_for_plain_and_compressed_sources(self):
+        event = json.dumps(response("small", 43, 43, "2026-11-03T15:00:00Z")).encode()
+        records = b"x" * (usage.MAX_RECORD * 3) + b"\n" + event + b"\n"
+        for compressed in (False, True):
+            path = self.logs / ("rollout-archive.jsonl.zst" if compressed else "rollout-plain.jsonl")
+            path.write_bytes(zstd.compress(records) if compressed else records)
+            history = self.snapshot()
+            self.assertTrue(history["partial"])
+            self.assertEqual(history["days"], {"2026-11-03": 43})
+            path.unlink()
+
+    def test_nonregular_rollout_rejected(self):
+        os.mkfifo(self.log)
+        with self.assertRaises(ValueError):
+            usage.scan_log(self.db, self.log)
+
+    def test_plain_scan_resumes_and_archive_reports_its_limit(self):
+        with patch.object(usage, "SCAN_BYTES", 1):
+            append(self.log, response("a", 10, 10, "2026-11-03T15:00:00Z"),
+                   response("b", 30, 20, "2026-11-03T16:00:00Z"))
+            self.assertTrue(self.snapshot()["pending"])
+            self.assertEqual(self.snapshot()["days"], {"2026-11-03": 30})
+            self.assertFalse(self.snapshot()["pending"])
+            archive = self.logs / "rollout-archive.jsonl.zst"
+            archive.write_bytes(zstd.compress(self.log.read_bytes()))
+            self.assertTrue(self.snapshot()["partial"])
+            self.assertTrue(self.snapshot()["partial"])
+
+    def test_old_ranges_and_totals_are_paged(self):
+        base = date(2000, 1, 1)
+        days = [(base + timedelta(days=i)).isoformat() for i in range(800)]
+        with self.db:
+            self.db.executemany("insert into hermes_days values (?, 10)", ((day,) for day in days))
+            self.db.executemany("insert into uncertain values (?, ?)",
+                                ((day, last) for i, day in enumerate(days) for last in days[i+1:i+12]))
+        page = usage.period(self.db, base + timedelta(days=100), base + timedelta(days=130))
+        self.assertEqual(len(page["days"]), 31)
+        self.assertEqual(len(page["approx"]), 32)
+        self.assertLess(len(json.dumps(page)), usage.MAX_REPLY)
+        self.assertLess(page["approx"][0][0], page["start"])
+        self.assertGreater(page["approx"][-1][1], page["end"])
+        with self.assertRaises(ValueError):
+            usage.period(self.db, base, base + timedelta(days=31))
 
 
 if __name__ == "__main__":

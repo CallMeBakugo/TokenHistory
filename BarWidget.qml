@@ -63,12 +63,13 @@ Ui.BarWidget {
             clip: true
             contentHeight: card.implicitHeight
             boundsBehavior: Flickable.StopAtBounds
-            Local.UsageCard {
+            Local.PagedUsageCard {
                 id: card
                 width: parent.width
-                history: root.feed.history
-                ready: root.feed.ready
-                failed: root.feed.failed
+                latest: root.feed.history
+                active: root.popupOpen
+                feedReady: root.feed.ready
+                feedFailed: root.feed.failed
             }
         }
     }

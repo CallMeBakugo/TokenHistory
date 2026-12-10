@@ -17,6 +17,7 @@ QtObject {
         stdout: SplitParser {
             onRead: function(line) {
                 try {
+                    if (line.length > 8192) throw Error("History reply too large")
                     const next = JSON.parse(line)
                     if (!next.days || !Array.isArray(next.approx) || !/^\d{4}-\d{2}-\d{2}$/.test(next.today))
                         return
