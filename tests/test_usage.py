@@ -1,5 +1,6 @@
 import json
 import os
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 import sqlite3
@@ -95,7 +96,7 @@ class UsageTests(unittest.TestCase):
         expected = {"2026-11-02": 15, "2026-11-03": 24}
         self.assertEqual(self.snapshot()["days"], expected)
         fork.unlink()
-        with sqlite3.connect(self.history) as reopened:
+        with closing(sqlite3.connect(self.history)) as reopened:
             self.assertEqual(usage.period(reopened, date(2026, 11, 1), date(2026, 11, 30))["days"], expected)
 
     def test_legacy_repeat_and_partial_write(self):
@@ -153,19 +154,47 @@ class UsageTests(unittest.TestCase):
     def test_nonregular_rollout_rejected(self):
         os.mkfifo(self.log)
         with self.assertRaises(ValueError):
-            usage.scan_log(self.db, self.log)
+            list(usage.scan_log(self.db, self.log))
 
-    def test_plain_scan_resumes_and_archive_reports_its_limit(self):
-        with patch.object(usage, "SCAN_BYTES", 1):
-            append(self.log, response("a", 10, 10, "2026-11-03T15:00:00Z"),
-                   response("b", 30, 20, "2026-11-03T16:00:00Z"))
-            self.assertTrue(self.snapshot()["pending"])
-            self.assertEqual(self.snapshot()["days"], {"2026-11-03": 30})
-            self.assertFalse(self.snapshot()["pending"])
-            archive = self.logs / "rollout-archive.jsonl.zst"
-            archive.write_bytes(zstd.compress(self.log.read_bytes()))
-            self.assertTrue(self.snapshot()["partial"])
-            self.assertTrue(self.snapshot()["partial"])
+    def test_archive_continues_across_batches_and_worker_restart(self):
+        first = json.dumps(response("a", 10, 10, "2026-11-03T15:00:00Z")).encode() + b"\n"
+        second = json.dumps(response("b", 30, 20, "2026-11-03T16:00:00Z")).encode() + b"\n"
+        archive = self.logs / "rollout-archive.jsonl.zst"
+        archive.write_bytes(zstd.compress(first) + zstd.compress(second))
+        with patch.object(usage, "SCAN_BYTES", 1), patch.object(usage, "BLOCK_BYTES", 32):
+            steps = usage.scan_log(self.db, archive)
+            while not self.db.execute("select count(*) from events").fetchone()[0]:
+                self.assertEqual(next(steps), (False, True))
+            steps.close()
+            self.assertFalse(self.db.in_transaction)
+            with closing(sqlite3.connect(self.history)) as db:
+                steps = list(usage.scan_log(db, archive))
+                self.assertIn((False, True), steps)
+                self.assertEqual(steps[-1], (False, False))
+                self.assertEqual(db.execute("select sum(tokens) from events").fetchone()[0], 30)
+                self.assertEqual(list(usage.scan_log(db, archive)), [(False, False)])
+
+    def test_hermes_page_and_deltas_commit_together(self):
+        self.hermes.mkdir()
+        source = self.hermes / "state.db"
+        with closing(sqlite3.connect(source)) as src, src:
+            src.execute("""create table sessions(id, started_at, ended_at, api_call_count,
+                        input_tokens,output_tokens,cache_read_tokens,cache_write_tokens)""")
+            src.executemany("insert into sessions values (?, 1793718000, 1793718000, 1, 10, 0, 0, 0)",
+                            [(str(i),) for i in range(7)])
+        with patch.object(usage, "HERMES_ROWS", 2):
+            steps = usage.scan_hermes(self.db, source)
+            self.assertEqual(next(steps), (False, True))
+            steps.close()
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(self.db.execute("select sum(tokens) from hermes_days").fetchone()[0], 20)
+            with closing(sqlite3.connect(self.history)) as db:
+                self.assertEqual(len(list(usage.scan_hermes(db, source))), 3)
+                self.assertEqual(db.execute("select sum(tokens) from hermes_days").fetchone()[0], 70)
+                with closing(sqlite3.connect(source)) as src, src:
+                    src.execute("update sessions set input_tokens=11")
+                list(usage.scan_hermes(db, source))
+                self.assertEqual(db.execute("select sum(tokens) from hermes_days").fetchone()[0], 77)
 
     def test_old_ranges_and_totals_are_paged(self):
         base = date(2000, 1, 1)

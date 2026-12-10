@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "bakugo.token-usage",
   "name": "TokenHistory",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "author": "CallMeBakugo",
   "description": "Browse local Codex and Hermes token usage by day in weekly and monthly charts or a calendar.",
   "kinds": [

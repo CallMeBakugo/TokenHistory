@@ -2,13 +2,12 @@
 """Collect local token counters without storing conversation text."""
 import hashlib
 import json
-import io
 import os
 import stat
 import sqlite3
 import sys
 from compression import zstd
-from contextlib import closing, contextmanager
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from time import monotonic, time
@@ -43,36 +42,34 @@ SCAN_SECONDS = 2
 MAX_REPLY = 8192
 
 
-class ArchiveReader:
-    """Check the deadline even when compressed frames produce no output."""
-    def __init__(self, source, deadline):
-        self.source = source
-        self.deadline = deadline
-
-    def read(self, size):
-        if monotonic() >= self.deadline:
-            raise TimeoutError("Archive time limit")
-        return self.source.read(size)
-
-    def seekable(self):
-        return False
+BLOCK_BYTES = 64 * 1024
+HERMES_ROWS = 256
 
 
-@contextmanager
-def open_log(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb", buffering=0) as source:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("Expected a regular rollout file")
-        deadline = monotonic() + SCAN_SECONDS
-        if path.suffix == ".zst":
-            options = {zstd.DecompressionParameter.window_log_max: 25}
-            with zstd.ZstdFile(ArchiveReader(source, deadline), "rb", options=options) as stream:
-                yield info, stream, deadline
-        else:
-            with io.BufferedReader(source) as stream:
-                yield info, stream, deadline
+def read_blocks(source, compressed, remaining):
+    """Yield bounded work even for concatenated frames with no decoded bytes."""
+    decoder = None
+    data = b""
+    while remaining or data or (decoder is not None and not decoder.needs_input):
+        if not data and (decoder is None or decoder.needs_input):
+            data = source.read(min(BLOCK_BYTES, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+        if not compressed:
+            yield data
+            data = b""
+            continue
+        if decoder is None:
+            decoder = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 25})
+        chunk = decoder.decompress(data, max_length=BLOCK_BYTES)
+        data = b""
+        if decoder.eof:
+            data = decoder.unused_data
+            decoder = None
+        yield chunk
+    if remaining or decoder is not None:
+        raise EOFError("Incomplete rollout")
 
 
 def ledger(path):
@@ -90,123 +87,225 @@ def ledger(path):
         CREATE INDEX IF NOT EXISTS uncertain_end ON uncertain(last,first);
         CREATE TABLE IF NOT EXISTS scan_limits (id BLOB PRIMARY KEY, more INTEGER, skipping INTEGER,
             partial INTEGER) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS hermes_progress (id BLOB PRIMARY KEY, inode INTEGER, started REAL,
+            phase INTEGER, cursor INTEGER, model_end INTEGER, session_end INTEGER, stamp BLOB) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS hermes_inputs (id BLOB PRIMARY KEY, stamp BLOB) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS model_sessions (source BLOB, session BLOB, sweep REAL,
+            PRIMARY KEY(source,session)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS tracking (since TEXT PRIMARY KEY) WITHOUT ROWID;
     """)
+    if db.execute("pragma user_version").fetchone()[0] == 0:
+        # Revisit archives that older collectors cached after reaching a budget.
+        with db:
+            db.execute("update scan_limits set more=1 where partial=1")
+            db.execute("pragma user_version=1")
     if not db.execute("select 1 from tracking limit 1").fetchone():
         db.execute("insert or ignore into tracking values(?)", (date.today().isoformat(),))
         db.commit()
     return db
 
 
+class Rollout:
+    def __init__(self, name):
+        self.default_owner = self.owner = name
+        self.modern = False
+        self.last_total = -1
+        self.remainder = bytearray()
+        self.skipping = self.partial = False
+
+    def feed(self, db, block):
+        start = 0
+        while start < len(block):
+            end = block.find(b"\n", start)
+            stop = len(block) if end == -1 else end + 1
+            if len(self.remainder) + stop - start > MAX_RECORD:
+                self.skipping = self.partial = True
+                self.remainder.clear()
+            if not self.skipping:
+                self.remainder.extend(block[start:stop])
+            if end != -1:
+                if not self.skipping:
+                    self.record(db, self.remainder)
+                self.remainder.clear()
+                self.skipping = False
+            start = stop
+
+    def record(self, db, raw):
+        prefix = raw[:300]
+        if not any(marker in prefix for marker in (b'"session_meta"', b'"token_usage_record"', b'"token_count"')):
+            return
+        try:
+            row = json.loads(raw)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+            return
+        kind, data = row.get("type"), row["payload"]
+        if kind == "session_meta":
+            if self.owner == self.default_owner:
+                self.owner = str(data.get("id") or self.owner)
+            return
+        stamp = row.get("timestamp")
+        day = local_day(stamp)
+        if not day:
+            return
+        if kind == "token_usage_record":
+            self.modern = True
+            tokens = codex_total(data.get("usage"))
+            cumulative = codex_total(data.get("thread_token_usage"))
+            response = data.get("response_id")
+            identity = key("response", data.get("thread_id") or self.owner, response or stamp, cumulative)
+        elif kind == "event_msg" and data.get("type") == "token_count" and not self.modern:
+            info = data.get("info") or {}
+            if not isinstance(info, dict):
+                return
+            tokens = codex_total(info.get("last_token_usage"))
+            cumulative = codex_total(info.get("total_token_usage"))
+            if not tokens or (cumulative and cumulative == self.last_total):
+                return
+            self.last_total = cumulative
+            # A fork copies timestamps and counters along with the event.
+            identity = key("legacy", stamp, cumulative, tokens)
+        else:
+            return
+        if tokens:
+            db.execute("insert or ignore into events values (?,?,?)", (identity, day, tokens))
+
+
 def scan_log(db, path):
+    """Keep the decoder alive across bounded passes. A restart can safely replay events."""
     compressed = path.suffix == ".zst"
-    file_id = key(path.name.removesuffix(".zst"))
-    cached = db.execute("select inode,size,modified,offset,owner,modern,last_total from files where id=?", (file_id,)).fetchone()
-    limits = db.execute("select more,skipping,partial from scan_limits where id=?", (file_id,)).fetchone()
-    more, skipping, partial = limits or (False, False, False)
-    with open_log(path) as (info, stream, deadline):
+    state = Rollout(path.name.removesuffix(".zst"))
+    file_id = key(state.owner)
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Expected a regular rollout file")
         fingerprint = (info.st_ino, info.st_size, info.st_mtime_ns)
+        cached = db.execute("select inode,size,modified,offset,owner,modern,last_total from files where id=?", (file_id,)).fetchone()
+        limits = db.execute("select more,skipping,partial from scan_limits where id=?", (file_id,)).fetchone()
+        more, skipping, partial = limits or (False, False, False)
         if cached and cached[:3] == fingerprint and not more:
-            return partial, False
-        offset, owner, modern, last_total = 0, path.name.removesuffix(".zst"), False, -1
+            yield bool(partial), False
+            return
+        offset = 0
         if cached and not compressed and cached[0] == info.st_ino and (
                 info.st_size > cached[1] or (more and cached[:3] == fingerprint)):
-            offset, owner, modern, last_total = cached[3:]
-            stream.seek(offset)
-        else:
-            partial = skipping = False
-        consumed = 0
-        more = False
-        while True:
-            if consumed >= SCAN_BYTES or monotonic() >= deadline:
-                more = not compressed
-                partial = partial or compressed
-                break
-            try:
-                raw = stream.readline(MAX_RECORD + 1)
-            except TimeoutError:
-                partial = True
-                break
-            if not raw:
-                break
-            consumed += len(raw)
-            complete = raw.endswith(b"\n")
-            if skipping or len(raw) > MAX_RECORD:
-                skipping = not complete
-                partial = True
-                offset += len(raw)
-                continue
-            if not complete and not compressed:
-                break  # retry a partially written record on append
-            offset += len(raw)
-            prefix = raw[:300]
-            if not any(marker in prefix for marker in (b'"session_meta"', b'"token_usage_record"', b'"token_count"')):
-                continue
-            try:
-                row = json.loads(raw)
-            except (ValueError, RecursionError):
-                continue
-            if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
-                continue
-            kind, data = row.get("type"), row["payload"]
-            if kind == "session_meta":
-                if owner == path.name.removesuffix(".zst"):
-                    owner = str(data.get("id") or owner)
-                continue
-            stamp = row.get("timestamp")
-            day = local_day(stamp)
-            if not day:
-                continue
-            if kind == "token_usage_record":
-                modern = True
-                tokens = codex_total(data.get("usage"))
-                cumulative = codex_total(data.get("thread_token_usage"))
-                response = data.get("response_id")
-                identity = key("response", data.get("thread_id") or owner, response or stamp, cumulative)
-            elif kind == "event_msg" and data.get("type") == "token_count" and not modern:
-                info = data.get("info") or {}
-                if not isinstance(info, dict):
-                    continue
-                tokens = codex_total(info.get("last_token_usage"))
-                cumulative = codex_total(info.get("total_token_usage"))
-                if not tokens or (cumulative and cumulative == last_total):
-                    continue
-                last_total = cumulative
-                # A fork copies timestamps and counters along with the event.
-                identity = key("legacy", stamp, cumulative, tokens)
-            else:
-                continue
-            if tokens:
-                db.execute("insert or ignore into events values (?,?,?)", (identity, day, tokens))
-    db.execute("insert or replace into files values (?,?,?,?,?,?,?,?)",
-               (file_id, *fingerprint, offset, owner, modern, last_total))
-    if more or partial:
-        db.execute("insert or replace into scan_limits values (?,?,?,?)", (file_id, more, skipping, partial))
-    elif limits:
-        db.execute("delete from scan_limits where id=?", (file_id,))
-    return partial, more
+            offset, state.owner, state.modern, state.last_total = cached[3:]
+            state.skipping, state.partial = skipping, partial
+            source.seek(offset)
+        blocks = read_blocks(source, compressed, info.st_size - offset)
+        more = True
+        while more:
+            deadline = monotonic() + SCAN_SECONDS
+            consumed = 0
+            with db:
+                db.execute("begin immediate")
+                for block in blocks:
+                    state.feed(db, block)
+                    offset += len(block)
+                    consumed += len(block)
+                    if consumed >= SCAN_BYTES or monotonic() >= deadline:
+                        break
+                else:
+                    more = False
+                    if compressed and state.remainder and not state.skipping:
+                        state.record(db, state.remainder)
+                        state.remainder.clear()
+                db.execute("insert or replace into files values (?,?,?,?,?,?,?,?)",
+                           (file_id, *fingerprint, offset - len(state.remainder), state.owner,
+                            state.modern, state.last_total))
+                if more or state.partial:
+                    db.execute("insert or replace into scan_limits values (?,?,?,?)",
+                               (file_id, more, state.skipping, state.partial))
+                else:
+                    db.execute("delete from scan_limits where id=?", (file_id,))
+            yield bool(state.partial), more
 
 
 def scan_hermes(db, path):
+    """Checkpoint each rowid page together with the counter deltas it contributed."""
     source = key(str(path.resolve()))
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Expected a regular Hermes database")
+    inode = info.st_ino
+    def stamp_of(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    try:
+        wal = stamp_of(path.with_name(path.name + "-wal").stat())
+    except FileNotFoundError:
+        wal = None
+    stamp = key(stamp_of(info), wal)
     previous = db.execute("select checked from scans where id=?", (source,)).fetchone()
-    now = time()
-    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as src:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as src:
         src.execute("pragma query_only=on")
-        src.execute("begin")
-        fields = "input_tokens,output_tokens,cache_read_tokens,cache_write_tokens"
-        has_usage = src.execute("select 1 from sqlite_master where type='table' and name='session_model_usage'").fetchone()
-        if has_usage:
-            query = f"""select session_id,model,billing_provider,billing_base_url,billing_mode,task,
-                               first_seen,last_seen,api_call_count,{fields} from session_model_usage"""
-            for session, model, provider, url, mode, task, first, last, calls, *parts in src.execute(query):
-                record_delta(db, key(session, model, provider, url, mode, task), first, last,
-                             calls, sum(map(count, parts)), previous)
-        fallback = "where not exists(select 1 from session_model_usage u where u.session_id=s.id)" if has_usage else ""
-        query = f"select id,started_at,coalesce(ended_at,started_at),api_call_count,{fields} from sessions s {fallback}"
-        for session, first, last, calls, *parts in src.execute(query):
-            record_delta(db, key("session", session), first, last, calls, sum(map(count, parts)), previous)
-    db.execute("insert or replace into scans values (?,?)", (source, now))
+        src.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024 * 1024)
+        deadline = monotonic() + SCAN_SECONDS
+        src.set_progress_handler(lambda: int(monotonic() >= deadline), 500)
+        progress = db.execute("""select started,phase,cursor,model_end,session_end,stamp from hermes_progress
+                                 where id=? and inode=?""", (source, inode)).fetchone()
+        if progress:
+            started, phase, cursor, model_end, session_end, stamp = progress
+        else:
+            if db.execute("select 1 from hermes_inputs where id=? and stamp=?", (source, stamp)).fetchone():
+                yield False, False
+                return
+            has_models = src.execute("select 1 from sqlite_master where type='table' and name='session_model_usage'").fetchone()
+            model_end = src.execute("select max(rowid) from session_model_usage").fetchone()[0] if has_models else None
+            session_end = src.execute("select max(rowid) from sessions").fetchone()[0]
+            started, phase, cursor = time(), int(model_end is None), None
+        fields = "api_call_count,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens"
+        while phase < 2:
+            deadline = monotonic() + SCAN_SECONDS
+            if phase == 0:
+                query = f"""select rowid,session_id,model,billing_provider,billing_base_url,billing_mode,task,
+                                   first_seen,last_seen,{fields} from session_model_usage"""
+                upper = model_end
+            else:
+                query = f"select rowid,id,started_at,coalesce(ended_at,started_at),{fields} from sessions"
+                upper = session_end
+            lower = "rowid > ? and " if cursor is not None else ""
+            params = (cursor, upper, HERMES_ROWS) if cursor is not None else (upper, HERMES_ROWS)
+            query += f" where {lower}rowid <= ? order by rowid limit ?"
+            processed = 0
+            with db:
+                db.execute("begin immediate")
+                try:
+                    with closing(src.execute(query, params)) as rows:
+                        for row in rows:
+                            if phase == 0:
+                                rowid, session, model, provider, url, mode, task, first, last, calls, *parts = row
+                                identity = key(session, model, provider, url, mode, task)
+                                db.execute("insert or replace into model_sessions values (?,?,?)",
+                                           (source, key(session), started))
+                            else:
+                                rowid, session, first, last, calls, *parts = row
+                                covered = model_end is not None and db.execute(
+                                    "select 1 from model_sessions where source=? and session=? and sweep=?",
+                                    (source, key(session), started)).fetchone()
+                                identity = None if covered else key("session", session)
+                            if identity is not None:
+                                record_delta(db, identity, first, last, calls, sum(map(count, parts)), previous)
+                            cursor = rowid
+                            processed += 1
+                            if monotonic() >= deadline:
+                                break
+                        else:
+                            if processed < HERMES_ROWS or cursor == upper:
+                                phase, cursor = phase + 1, None
+                except sqlite3.OperationalError as error:
+                    if error.sqlite_errorcode != sqlite3.SQLITE_INTERRUPT or not processed:
+                        raise
+                if phase == 2:
+                    db.execute("insert or replace into scans values (?,?)", (source, started))
+                    db.execute("delete from hermes_progress where id=?", (source,))
+                    db.execute("insert or replace into hermes_inputs values (?,?)", (source, stamp))
+                else:
+                    db.execute("insert or replace into hermes_progress values (?,?,?,?,?,?,?,?)",
+                               (source, inode, started, phase, cursor, model_end, session_end, stamp))
+            yield False, phase < 2
 
 
 def record_delta(db, identity, first, last, calls, total, previous):
@@ -265,28 +364,34 @@ def discover():
     return watches, logs, databases
 
 
+def source_batches(db, reader, paths):
+    for path in paths:
+        try:
+            yield from reader(db, path)
+        except (OSError, sqlite3.Error, EOFError, ValueError, zstd.ZstdError) as error:
+            print(f"Token history: {type(error).__name__} while reading a usage source", file=sys.stderr)
+            yield True, False
+
+
 def scan_batches(db):
-    deadline = monotonic() + SCAN_SECONDS
     watches, logs, databases = discover()
-    partial = pending = False
-    for reader, paths in ((scan_log, logs), (scan_hermes, databases)):
-        for path in paths:
-            try:
-                with db:
-                    db.execute("begin immediate")
-                    if reader is scan_log:
-                        skipped, more = reader(db, path)
-                        partial |= bool(skipped)
-                        pending |= bool(more)
-                    else:
-                        reader(db, path)
-            except (OSError, sqlite3.Error, EOFError, ValueError, zstd.ZstdError) as error:
-                print(f"Token history: {type(error).__name__} while reading a usage source", file=sys.stderr)
-                partial = True
-            if monotonic() >= deadline:
+    # Alternate source types. At most one rollout decoder and one Hermes
+    # reader remain open between updates, even for a large archive tree.
+    readers = [source_batches(db, scan_hermes, databases), source_batches(db, scan_log, logs)]
+    partial = False
+    deadline = monotonic() + SCAN_SECONDS
+    while readers:
+        for reader in readers.copy():
+            step = next(reader, None)
+            if step is None:
+                readers.remove(reader)
+                continue
+            skipped, more = step
+            partial |= skipped
+            if more or monotonic() >= deadline:
                 yield watches, recent(db, partial, True), False
                 deadline = monotonic() + SCAN_SECONDS
-    yield watches, recent(db, partial, pending), True
+    yield watches, recent(db, partial, False), True
 
 
 def refresh(db):
@@ -354,9 +459,11 @@ def main():
     updates = QTimer(singleShot=True, interval=12000)
     midnight = QTimer(singleShot=True)
     batches = None
+    dirty = False
     def publish():
-        nonlocal batches
+        nonlocal batches, dirty
         if batches is None:
+            dirty = False
             batches = scan_batches(db)
         paths, result, finished = next(batches)
         if finished:
@@ -369,17 +476,21 @@ def main():
         if previous - paths:
             watcher.removePaths(sorted(previous - paths))
         send(result)
-        if result["pending"]:
-            updates.start(1000)
+        if result["pending"] or dirty:
+            updates.start(50)
         tomorrow = datetime.combine(date.today() + timedelta(days=1), datetime.min.time()).timestamp()
         midnight.start(max(1000, round((tomorrow - time()) * 1000) + 250))
     def schedule(_):
+        nonlocal dirty
+        dirty = True
         if not updates.isActive():
             updates.start(12000)
     # A click after suspend also refreshes the day and any missed file events.
     stdin = QSocketNotifier(sys.stdin.fileno(), QSocketNotifier.Type.Read)
     def request_refresh(*_):
+        nonlocal dirty
         if os.read(sys.stdin.fileno(), 4096):
+            dirty = True
             updates.start(150)
         else:
             stdin.setEnabled(False)
