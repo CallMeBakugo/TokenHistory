@@ -99,6 +99,44 @@ class UsageTests(unittest.TestCase):
         with closing(sqlite3.connect(self.history)) as reopened:
             self.assertEqual(usage.period(reopened, date(2026, 11, 1), date(2026, 11, 30))["days"], expected)
 
+    def test_reopen_clears_owners_even_for_deleted_logs(self):
+        append(self.log, response("a", 15, 15, "2026-11-03T15:00:00Z"))
+        self.snapshot()
+        self.log.unlink()
+        with self.db:
+            self.db.execute("update files set owner=?", (self.log.name,))
+            self.db.execute("insert into files (id,owner) values (?,?)", (b"old", "old-session-id"))
+        self.db.close()
+        with closing(usage.ledger(self.history)) as db:
+            self.assertEqual(db.execute("select count(*),count(owner) from files").fetchone(), (2, 0))
+            self.assertEqual(db.execute("select sum(tokens) from events").fetchone()[0], 15)
+        history = self.history.read_bytes()
+        self.assertNotIn(self.log.name.encode(), history)
+        self.assertNotIn(b"old-session-id", history)
+
+    def test_threadless_replay_after_resume_keeps_owners_private(self):
+        first = response("a", 15, 15, "2026-11-03T15:00:00Z")
+        second = response("b", 25, 10, "2026-11-03T15:01:00Z")
+        del first["payload"]["thread_id"], second["payload"]["thread_id"]
+        meta = {"type": "session_meta", "payload": {"id": "private-session-id"}}
+        append(self.log, {}, meta, first)
+        fallback = self.logs / "rollout-fallback.jsonl"
+        append(fallback, first)
+        self.assertEqual(self.snapshot()["days"], {"2026-11-03": 30})
+        self.assertEqual(self.db.execute("select count(owner) from files").fetchone()[0], 0)
+        self.db.close()
+        self.db = self.enterContext(closing(usage.ledger(self.history)))
+        append(self.log, first, second)
+        append(fallback, first)
+        with patch.object(usage, "BLOCK_BYTES", 16), patch.object(usage, "SCAN_BYTES", 32):
+            self.assertEqual(self.snapshot()["days"], {"2026-11-03": 40})
+        append(self.logs / "rollout-copy.jsonl", meta, first, second)
+        self.assertEqual(self.snapshot()["days"], {"2026-11-03": 40})
+        self.assertEqual(self.db.execute("select count(owner) from files").fetchone()[0], 0)
+        history = self.history.read_bytes()
+        self.assertNotIn(b"private-session-id", history)
+        self.assertNotIn(fallback.name.encode(), history)
+
     def test_legacy_repeat_and_partial_write(self):
         append(self.log, legacy(100, 10, "2026-06-01T12:03:00Z"),
                legacy(100, 10, "2026-06-01T12:04:10Z"))

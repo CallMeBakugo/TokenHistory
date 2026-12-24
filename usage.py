@@ -99,6 +99,11 @@ def ledger(path):
         with db:
             db.execute("update scan_limits set more=1 where partial=1")
             db.execute("pragma user_version=1")
+    # Older checkpoints kept raw session IDs or filenames, even for deleted logs.
+    if db.execute("select 1 from files where owner is not null limit 1").fetchone():
+        with db:
+            db.execute("pragma secure_delete=on")
+            db.execute("update files set owner=null where owner is not null")
     if not db.execute("select 1 from tracking limit 1").fetchone():
         db.execute("insert or ignore into tracking values(?)", (date.today().isoformat(),))
         db.commit()
@@ -132,6 +137,8 @@ class Rollout:
 
     def record(self, db, raw):
         prefix = raw[:300]
+        if db is None and b'"session_meta"' not in prefix:
+            return
         if not any(marker in prefix for marker in (b'"session_meta"', b'"token_usage_record"', b'"token_count"')):
             return
         try:
@@ -144,6 +151,8 @@ class Rollout:
         if kind == "session_meta":
             if self.owner == self.default_owner:
                 self.owner = str(data.get("id") or self.owner)
+            return
+        if db is None:
             return
         stamp = row.get("timestamp")
         day = local_day(stamp)
@@ -183,7 +192,7 @@ def scan_log(db, path):
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Expected a regular rollout file")
         fingerprint = (info.st_ino, info.st_size, info.st_mtime_ns)
-        cached = db.execute("select inode,size,modified,offset,owner,modern,last_total from files where id=?", (file_id,)).fetchone()
+        cached = db.execute("select inode,size,modified,offset,modern,last_total from files where id=?", (file_id,)).fetchone()
         limits = db.execute("select more,skipping,partial from scan_limits where id=?", (file_id,)).fetchone()
         more, skipping, partial = limits or (False, False, False)
         if cached and cached[:3] == fingerprint and not more:
@@ -192,8 +201,20 @@ def scan_log(db, path):
         offset = 0
         if cached and not compressed and cached[0] == info.st_ino and (
                 info.st_size > cached[1] or (more and cached[:3] == fingerprint)):
-            offset, state.owner, state.modern, state.last_total = cached[3:]
+            offset, state.modern, state.last_total = cached[3:]
             state.skipping, state.partial = skipping, partial
+            # Recover the fallback for threadless responses without replaying usage.
+            header = Rollout(state.default_owner)
+            consumed, deadline = 0, monotonic() + SCAN_SECONDS
+            for block in read_blocks(source, False, offset):
+                header.feed(None, block)
+                if header.owner != header.default_owner:
+                    state.owner = header.owner
+                    break
+                consumed += len(block)
+                if consumed >= SCAN_BYTES or monotonic() >= deadline:
+                    yield bool(partial), True
+                    consumed, deadline = 0, monotonic() + SCAN_SECONDS
             source.seek(offset)
         blocks = read_blocks(source, compressed, info.st_size - offset)
         more = True
@@ -213,8 +234,8 @@ def scan_log(db, path):
                     if compressed and state.remainder and not state.skipping:
                         state.record(db, state.remainder)
                         state.remainder.clear()
-                db.execute("insert or replace into files values (?,?,?,?,?,?,?,?)",
-                           (file_id, *fingerprint, offset - len(state.remainder), state.owner,
+                db.execute("insert or replace into files values (?,?,?,?,?,null,?,?)",
+                           (file_id, *fingerprint, offset - len(state.remainder),
                             state.modern, state.last_total))
                 if more or state.partial:
                     db.execute("insert or replace into scan_limits values (?,?,?,?)",
